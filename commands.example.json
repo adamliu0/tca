@@ -1,6 +1,15 @@
 {
   "cooldown_seconds": 10,
   "!discord": "https://discord.gg/example",
+  "!hug": {
+    "reply": "{user} hugs {target}!",
+    "aliases": ["!cuddle"]
+  },
+  "!so": {
+    "reply": "Go follow {target} at https://twitch.tv/{target}",
+    "permission": "moderator",
+    "cooldown_seconds": 30
+  },
   "!song": {
     "handler": "spotify_song"
   },

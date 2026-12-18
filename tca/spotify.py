@@ -4,15 +4,19 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from pathlib import Path
 
 import requests
 import spotipy
+from spotipy.cache_handler import CacheHandler
 from spotipy.exceptions import SpotifyException, SpotifyOauthError
-from spotipy.oauth2 import CacheFileHandler, SpotifyOAuth
+from spotipy.oauth2 import SpotifyOAuth
 
 from tca.media_session import desktop_spotify
+from tca.protect import is_protected_file, read_protected_json, write_protected_json
 from tca.replies import format_playlist, format_song, playlist_id
 
 logger = logging.getLogger("tca")
@@ -24,6 +28,35 @@ SCOPES = (
 # Reading the queue needs user-read-playback-state. Adding to it needs user-modify-playback-state.
 PLAYBACK_SCOPES = frozenset({"user-read-playback-state", "user-modify-playback-state"})
 REDIRECT_URI = "http://127.0.0.1:8888/callback"
+# The song widget and the request list both poll the queue every 3 seconds.
+# One read inside this window answers both.
+QUEUE_MAX_AGE = 2.5
+
+
+class ProtectedCacheHandler(CacheHandler):
+    """The Spotify sign-in, saved in .spotify_cache and encrypted for this Windows user."""
+
+    def __init__(self, cache_path: Path) -> None:
+        self.cache_path = str(cache_path)
+
+    def get_cached_token(self) -> dict | None:
+        data = read_protected_json(Path(self.cache_path))
+        return data if isinstance(data, dict) else None
+
+    def save_token_to_cache(self, token_info: dict) -> None:
+        try:
+            write_protected_json(Path(self.cache_path), token_info)
+        except OSError:
+            logger.exception("Could not save the Spotify login.")
+
+    def encrypt_existing(self) -> None:
+        """Encrypt a sign-in saved before encryption was added."""
+        path = Path(self.cache_path)
+        if not path.exists() or is_protected_file(path):
+            return
+        token = self.get_cached_token()
+        if token is not None:
+            self.save_token_to_cache(token)
 
 
 @dataclass(frozen=True)
@@ -46,13 +79,23 @@ class SpotifyUnavailable(Exception):
 
 
 class SpotifyNow:
-    def __init__(self, client_id: str, client_secret: str, redirect_uri: str, cache_path: Path) -> None:
+    def __init__(
+        self,
+        client_id: str,
+        client_secret: str,
+        redirect_uri: str,
+        cache_path: Path,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        cache = ProtectedCacheHandler(cache_path)
+        cache.encrypt_existing()
         self.auth = SpotifyOAuth(
             client_id=client_id,
             client_secret=client_secret,
             redirect_uri=redirect_uri,
             scope=SCOPES,
-            cache_handler=CacheFileHandler(cache_path=str(cache_path)),
+            cache_handler=cache,
             open_browser=True,
         )
         self.client = spotipy.Spotify(auth_manager=self.auth, requests_timeout=10)
@@ -61,6 +104,8 @@ class SpotifyNow:
         self._desktop_artwork: bytes | None = None
         self._desktop = desktop_spotify
         self._logged_desktop = False
+        self._clock = clock
+        self._queue_cache: tuple[float, list[str], dict[str, str]] | None = None
         # A chat command must not open a browser or wait for keyboard input.
         self._block_browser()
 
@@ -78,6 +123,7 @@ class SpotifyNow:
         """Drop the saved Spotify sign-in. The app credentials stay."""
         with self._lock:
             self._signed_out = True
+            self._queue_cache = None
             path = Path(self.auth.cache_handler.cache_path)
             try:
                 path.unlink(missing_ok=True)
@@ -166,20 +212,27 @@ class SpotifyNow:
                 raise SpotifyUnavailable("Spotify couldn't find that song.")
             artist, title = _track_names(data)
             self._add_to_queue(uri)
+            self._queue_cache = None
         return QueuedTrack(track_id=track_id, title=title, artist=artist)
 
     def upcoming_track_ids(self) -> list[str]:
         """Track ids still waiting in the Spotify queue, in playback order."""
         return self.upcoming_queue()[0]
 
-    def upcoming_queue(self) -> tuple[list[str], dict[str, str]]:
-        """Queue track ids, and an album-art URL for each id Spotify included."""
+    def upcoming_queue(self, *, max_age: float = QUEUE_MAX_AGE) -> tuple[list[str], dict[str, str]]:
+        """Queue track ids, and an album-art URL for each id Spotify included.
+
+        A read from the last ``max_age`` seconds is reused.
+        """
         with self._lock:
             if self._signed_out:
                 raise SpotifyUnavailable(
                     "Spotify needs to be linked again before the queue can be read.",
                     needs_login=True,
                 )
+            cached = self._queue_cache
+            if cached is not None and self._clock() - cached[0] < max_age:
+                return list(cached[1]), dict(cached[2])
             try:
                 payload = self.client.queue()
             except SpotifyOauthError as exc:
@@ -196,9 +249,11 @@ class SpotifyNow:
                 raise _queue_problem(exc, missing="Spotify needs something playing before the queue can be read.") from exc
             except requests.RequestException as exc:
                 raise SpotifyUnavailable("Spotify isn't available right now.") from exc
-        if not isinstance(payload, dict):
-            raise SpotifyUnavailable("Spotify returned an unexpected queue.")
-        return queue_listing(payload)
+            if not isinstance(payload, dict):
+                raise SpotifyUnavailable("Spotify returned an unexpected queue.")
+            ids, images = queue_listing(payload)
+            self._queue_cache = (self._clock(), ids, images)
+        return list(ids), dict(images)
 
     def _allow_browser(self) -> None:
         self.auth.open_browser = True

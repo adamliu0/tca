@@ -1,0 +1,51 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+
+      - name: Install
+        run: python -m pip install -r requirements-dev.txt
+
+      - name: Check the tag matches the version
+        shell: pwsh
+        run: |
+          $version = python -c "import tca; print(tca.__version__)"
+          if ("v$version" -ne "${{ github.ref_name }}") {
+            throw "Tag ${{ github.ref_name }} does not match tca.__version__ ($version)."
+          }
+
+      - name: Test
+        run: python -m unittest discover -s tests
+
+      - name: Build TCA.exe
+        run: python -m PyInstaller --noconfirm tca.spec
+
+      - name: Publish the release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "${{ github.ref_name }}" *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload "${{ github.ref_name }}" dist/TCA.exe --clobber
+          } else {
+            gh release create "${{ github.ref_name }}" dist/TCA.exe --title "TCA ${{ github.ref_name }}" --generate-notes
+          }

@@ -9,12 +9,31 @@ from collections.abc import Callable
 
 import twitchio
 from twitchio import eventsub
-from twitchio.exceptions import HTTPException
+from twitchio.exceptions import HTTPException, InvalidTokenException
 
-from tca.commands import Command, CommandFile, HandlerCommand, TextCommand, on_cooldown
+from tca.commands import (
+    CommandFile,
+    HandlerCommand,
+    TextCommand,
+    chatter_rank,
+    on_cooldown,
+    permits,
+    render_reply,
+)
+from tca.protect import TokenStore
 from tca.replies import ReplyMemory, clamp_message
 from tca.request_log import RequestLog, SongRequest, format_request_queue
 from tca.song_request import is_song_request_reward, track_id_from_text
+from tca.song_reward import (
+    MANAGE_SCOPE,
+    NEEDS_LINK,
+    REFUNDED,
+    REWARD_PROMPT,
+    REWARD_TITLE,
+    RewardCheck,
+    classify_rewards,
+    reward_problem,
+)
 from tca.spotify import QueuedTrack, SpotifyNow, SpotifyUnavailable
 from tca.status import AppStatus
 
@@ -37,12 +56,15 @@ class Autoreply(twitchio.Client):
         client_secret: str,
         bot_id: str | None,
         requests: RequestLog,
+        tokens: TokenStore,
         report_oauth: Callable[[bool], None] | None = None,
+        report_listening: Callable[[], None] | None = None,
     ) -> None:
         scopes = twitchio.Scopes(
             user_read_chat=True,
             user_write_chat=True,
             channel_read_redemptions=True,
+            channel_manage_redemptions=True,
         )
         super().__init__(
             client_id=client_id,
@@ -63,7 +85,12 @@ class Autoreply(twitchio.Client):
         self._redemptions = ReplyMemory(limit=200)
         self._spotify_lock = asyncio.Lock()
         self._requests = requests
+        self._token_store = tokens
+        self._tokens_loaded = False
+        self._scopes: set[str] = set()
+        self._managed_reward_id: str | None = None
         self._report_oauth = report_oauth
+        self._report_listening = report_listening
         self._handlers: dict[str, Callable[[], str]] = {
             "spotify_song": self._song_reply,
             "spotify_playlist": self._playlist_reply,
@@ -137,7 +164,8 @@ class Autoreply(twitchio.Client):
             self.status.mark_twitch_error(message, can_link=True)
             return
         try:
-            await self.add_token(payload.access_token, payload.refresh_token)
+            validated = await self.add_token(payload.access_token, payload.refresh_token)
+            self._scopes = set(validated.scopes)
             await self.save_tokens()
         except Exception:
             logger.exception("Could not save the Twitch login")
@@ -152,10 +180,39 @@ class Autoreply(twitchio.Client):
             self.account = payload.user_login
         logger.info("Twitch login saved for %s.", self.account or payload.user_id)
         await self._listen(required=True)
+        if self._song_requests:
+            await self.refresh_song_reward()
 
     async def event_token_refreshed(self, payload: twitchio.TokenRefreshedPayload) -> None:
         del payload
         await self.save_tokens()
+
+    async def load_tokens(self, path: str | None = None, /) -> None:
+        del path
+        plain = self._token_store.needs_encryption()
+        for user_id, value in self._token_store.load().items():
+            token, refresh = value.get("token"), value.get("refresh")
+            if not isinstance(token, str) or not isinstance(refresh, str):
+                continue
+            try:
+                validated = await self.add_token(token, refresh)
+            except InvalidTokenException:
+                logger.warning("The saved Twitch login for %s is no longer valid.", user_id)
+                continue
+            self._scopes.update(validated.scopes)
+        self._tokens_loaded = True
+        if plain:
+            await self.save_tokens()
+
+    async def save_tokens(self, path: str | None = None, /) -> None:
+        del path
+        # Saving before the file was read would replace the saved login with nothing.
+        if not self._tokens_loaded:
+            return
+        try:
+            self._token_store.save(self.tokens)
+        except OSError:
+            logger.exception("Could not save the Twitch login")
 
     async def event_message(self, payload: twitchio.ChatMessage) -> None:
         text = payload.text.strip()
@@ -164,25 +221,44 @@ class Autoreply(twitchio.Client):
         if self.commands.reload_if_changed():
             logger.info("Command list updated.")
 
-        matched = self.commands.book.match(text)
+        book = self.commands.book
+        matched = book.match(text)
         if matched is None:
             return
         name, command = matched
+        chatter = payload.chatter
+        rank = chatter_rank(
+            broadcaster=bool(chatter.broadcaster),
+            moderator=bool(chatter.moderator),
+            vip=bool(chatter.vip),
+            subscriber=bool(chatter.subscriber),
+        )
+        if not permits(command.permission, rank):
+            logger.info("Ignored %s from %s because it is for %s.", name, _chatter_name(payload), command.permission)
+            return
         now = time.monotonic()
-        if on_cooldown(self._cooldowns.get(name), now, self.commands.book.cooldown_seconds):
+        if on_cooldown(self._cooldowns.get(name), now, book.cooldown_for(command)):
             logger.info("Ignored %s from %s because that command is on cooldown.", name, _chatter_name(payload))
             return
 
-        try:
-            async with self._spotify_lock:
-                reply = await asyncio.to_thread(self._build_reply, command)
-        except SpotifyUnavailable as exc:
-            logger.exception("Spotify request failed")
-            if exc.needs_login:
-                self.status.note_spotify_reauth(str(exc) or "Link Spotify again.")
-                reply = str(exc) or "Spotify needs to be linked again."
-            else:
-                reply = "Spotify isn't available right now."
+        if isinstance(command, TextCommand):
+            reply = render_reply(
+                command.text,
+                user=chatter.display_name or chatter.name or "",
+                channel=self.account or "",
+                message=text,
+            )
+        else:
+            try:
+                async with self._spotify_lock:
+                    reply = await asyncio.to_thread(self._handler_reply, command)
+            except SpotifyUnavailable as exc:
+                logger.exception("Spotify request failed")
+                if exc.needs_login:
+                    self.status.note_spotify_reauth(str(exc) or "Link Spotify again.")
+                    reply = str(exc) or "Spotify needs to be linked again."
+                else:
+                    reply = "Spotify isn't available right now."
 
         self._cooldowns[name] = now
         if await self._say(reply):
@@ -202,10 +278,17 @@ class Autoreply(twitchio.Client):
             return
         self._redemptions.remember(payload.id)
         viewer = payload.user.name or payload.user.id
+        # Only a reward this app created can be refunded or marked complete.
+        settle = (
+            self._managed_reward_id is not None
+            and payload.reward.id == self._managed_reward_id
+            and payload.status == "unfulfilled"
+        )
         track_id = track_id_from_text(user_input)
         if track_id is None:
             logger.info("Song request from %s had no Spotify song link.", viewer)
-            await self._say("That song request needs a Spotify song link.")
+            refunded = settle and await self._settle(payload, refund=True)
+            await self._say("That song request needs a Spotify song link." + (REFUNDED if refunded else ""))
             return
         try:
             async with self._spotify_lock:
@@ -222,11 +305,79 @@ class Autoreply(twitchio.Client):
             logger.exception("Could not queue a song request from %s", viewer)
             if exc.needs_login:
                 self.status.note_spotify_reauth("Link Spotify again so song requests can be queued.")
-            await self._say(str(exc) or "Spotify isn't available right now.")
+            refunded = settle and await self._settle(payload, refund=True)
+            await self._say((str(exc) or "Spotify isn't available right now.") + (REFUNDED if refunded else ""))
             return
 
+        if settle:
+            await self._settle(payload, refund=False)
         if await self._say(f"Queued: {queued.label}"):
             logger.info("Queued %s for %s.", queued.label, viewer)
+
+    async def _settle(self, payload: twitchio.ChannelPointsRedemptionAdd, *, refund: bool) -> bool:
+        """Refund a failed request, or mark a queued one complete. True when Twitch accepted it."""
+        if not self.bot_id:
+            return False
+        try:
+            if refund:
+                await payload.refund(token_for=self.bot_id)
+            else:
+                await payload.fulfill(token_for=self.bot_id)
+        except HTTPException as exc:
+            logger.exception("Twitch did not %s the song request", "refund" if refund else "complete")
+            if exc.status in {401, 403}:
+                self.status.note_twitch_reauth(NEEDS_LINK)
+            return False
+        if refund:
+            logger.info("Refunded a song request from %s.", payload.user.name or payload.user.id)
+        return True
+
+    async def refresh_song_reward(self) -> RewardCheck:
+        """Find out whether the Spotify Song Request reward is one TCA can refund."""
+        if not self.bot_id:
+            check = RewardCheck("unknown", "")
+        elif MANAGE_SCOPE not in self._scopes:
+            check = RewardCheck("needs_link", NEEDS_LINK)
+            self.status.note_twitch_reauth(NEEDS_LINK)
+        else:
+            user = self.create_partialuser(self.bot_id)
+            try:
+                every = await user.fetch_custom_rewards()
+                mine = await user.fetch_custom_rewards(manageable=True)
+            except HTTPException as exc:
+                logger.warning("Could not read the channel point rewards: %s", exc)
+                check = reward_problem(exc.status, _twitch_message(exc))
+            except Exception:
+                logger.exception("Could not read the channel point rewards")
+                check = reward_problem(0, "")
+            else:
+                check = classify_rewards(every, mine)
+        self._managed_reward_id = check.reward_id
+        self.status.set_reward(check.state, check.detail, check.cost)
+        return check
+
+    async def save_song_reward(self, cost: int) -> str:
+        """Create the reward, or change the cost of the one TCA made. Returns a note for the window."""
+        check = await self.refresh_song_reward()
+        if check.state not in {"managed", "missing"} or not self.bot_id:
+            return check.detail
+        user = self.create_partialuser(self.bot_id)
+        try:
+            if check.state == "managed":
+                found = await user.fetch_custom_rewards(ids=[check.reward_id or ""], manageable=True)
+                if not found:
+                    return (await self.refresh_song_reward()).detail
+                await found[0].update(cost=cost)
+                note = f"Saved. The reward costs {cost} points, and refunds are on."
+            else:
+                await user.create_custom_reward(REWARD_TITLE, cost, prompt=REWARD_PROMPT)
+                note = f"Created the {REWARD_TITLE} reward for {cost} points. Refunds are on."
+        except HTTPException as exc:
+            logger.exception("Twitch did not save the song request reward")
+            return reward_problem(exc.status, _twitch_message(exc)).detail
+        await self.refresh_song_reward()
+        logger.info(note)
+        return note
 
     def _queue_track(self, track_id: str) -> QueuedTrack:
         spotify = self.spotify
@@ -252,15 +403,11 @@ class Autoreply(twitchio.Client):
             return False
         return True
 
-    def _build_reply(self, command: Command) -> str:
-        if isinstance(command, TextCommand):
-            return command.text
-        if isinstance(command, HandlerCommand):
-            handler = self._handlers.get(command.handler)
-            if handler is None:
-                return "That command is not set up."
-            return handler()
-        return "That command is not set up."
+    def _handler_reply(self, command: HandlerCommand) -> str:
+        handler = self._handlers.get(command.handler)
+        if handler is None:
+            return "That command is not set up."
+        return handler()
 
     async def _listen(self, *, required: bool = False) -> None:
         if not self.bot_id or self.bot_id not in self.tokens:
@@ -295,6 +442,8 @@ class Autoreply(twitchio.Client):
         account = self.account or "your account"
         self.status.mark_listening(account)
         logger.info("Listening in %s's chat.", account)
+        if self._report_listening is not None:
+            self._report_listening()
         await self._listen_for_song_requests()
 
     async def _listen_for_song_requests(self) -> None:
@@ -316,6 +465,7 @@ class Autoreply(twitchio.Client):
         self._song_requests = True
         self.status.clear_twitch_reauth()
         logger.info("Listening for Spotify Song Request redemptions.")
+        await self.refresh_song_reward()
 
     def _remember_login(self) -> None:
         user = self.user
@@ -326,3 +476,8 @@ class Autoreply(twitchio.Client):
 
 def _chatter_name(payload: twitchio.ChatMessage) -> str:
     return payload.chatter.name or payload.chatter.id
+
+
+def _twitch_message(exc: HTTPException) -> str:
+    extra = exc.extra.get("message", "") if isinstance(exc.extra, dict) else ""
+    return f"{exc} {extra}"

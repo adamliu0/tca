@@ -16,6 +16,12 @@ class Snapshot:
     spotify_state: str = "checking"
     spotify_detail: str = ""
     spotify_can_link: bool = False
+    # unknown until Twitch is connected. See tca.song_reward.RewardCheck for the others.
+    reward_state: str = "unknown"
+    reward_detail: str = ""
+    reward_cost: int = 0
+    update_version: str = ""
+    update_url: str = ""
 
 
 @dataclass(frozen=True)
@@ -111,6 +117,21 @@ class AppStatus:
             twitch_can_link=False,
         )
 
+    def set_reward(self, state: str, detail: str = "", cost: int = 0) -> None:
+        self.update(reward_state=state, reward_detail=detail, reward_cost=cost)
+
+    def note_update(self, version: str, url: str) -> None:
+        self.update(update_version=version, update_url=url)
+
+    def mark_reconnecting(self, message: str) -> None:
+        self.update(
+            phase="waiting",
+            detail=message,
+            twitch_state="reconnecting",
+            twitch_detail=message,
+            twitch_can_link=False,
+        )
+
     def note_twitch_reauth(self, message: str) -> None:
         self.update(twitch_detail=message, twitch_can_link=True)
 
@@ -166,6 +187,7 @@ _ACCOUNT_LABELS = {
     "connected": ("Connected", "ok"),
     "not_connected": ("Not connected", "wait"),
     "linking": ("Waiting for approval", "wait"),
+    "reconnecting": ("Reconnecting…", "wait"),
     "error": ("Problem", "bad"),
     "not_configured": ("Not configured", "bad"),
     "needs_setup": ("Setup needed", "wait"),

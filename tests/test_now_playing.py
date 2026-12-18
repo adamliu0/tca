@@ -17,7 +17,7 @@ from tca.now_playing import (
     widget_response,
 )
 from tca.spotify import SpotifyUnavailable
-from tca.ui import _NowPlayingPanel
+from tca.ui.now_playing_panel import NowPlayingPanel
 from tca.request_log import RequestLog, SongRequest, requester_for_current
 
 
@@ -194,7 +194,7 @@ class WidgetPageTests(unittest.TestCase):
                 site = WidgetSite(feed)
                 holder = tk.Frame(root)
                 holder.pack()
-                panel = _NowPlayingPanel(holder, root, site, Path(folder))
+                panel = NowPlayingPanel(holder, root, site, Path(folder))
                 panel.frame.pack()
                 root.update()
                 entry = panel._address_entry

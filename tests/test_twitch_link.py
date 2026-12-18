@@ -6,12 +6,8 @@ from pathlib import Path
 
 from tca.commands import CommandFile
 from tca.config_store import Config
-from tca.main import (
-    Runtime,
-    _wait_until_port_free,
-    twitch_link_action,
-    twitch_save_action,
-)
+from tca.main import Runtime, twitch_link_action, twitch_save_action
+from tca.ports import wait_until_port_free
 from tca.request_log import RequestLog
 from tca.status import AppStatus
 
@@ -76,10 +72,10 @@ class TwitchReconnectTests(unittest.TestCase):
         held.listen(1)
         port = held.getsockname()[1]
         try:
-            self.assertFalse(_wait_until_port_free(port, 0.3))
+            self.assertFalse(wait_until_port_free(port, 0.3))
         finally:
             held.close()
-        self.assertTrue(_wait_until_port_free(port, 1.5))
+        self.assertTrue(wait_until_port_free(port, 1.5))
 
 
 class _QuietBot:

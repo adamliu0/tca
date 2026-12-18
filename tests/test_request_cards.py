@@ -9,8 +9,10 @@ from PIL import Image
 from tca.artwork import card_images, fetch_album_art
 from tca.commands import CommandFile
 from tca.request_log import RequestBoard, RequestLog, SongRequest
+from tca.song_reward import DEFAULT_COST, MANAGED, MISSING
 from tca.spotify import album_image_url, queue_listing
-from tca.ui import _CommandPanel, _RequestPanel
+from tca.ui.commands_panel import CommandPanel
+from tca.ui.requests_panel import RequestPanel
 
 
 class QueueArtTests(unittest.TestCase):
@@ -78,7 +80,7 @@ class RequestCardTests(unittest.TestCase):
         try:
             holder = tk.Frame(root)
             holder.pack(fill="both", expand=True)
-            panel = _RequestPanel(
+            panel = RequestPanel(
                 holder,
                 _Board(),
                 on_changed=lambda: None,
@@ -108,7 +110,7 @@ class RequestCardTests(unittest.TestCase):
             board.rows = ((1, "track", "Midnight", "Nova", "ada", url),)
             holder = tk.Frame(root)
             holder.pack(fill="both", expand=True)
-            panel = _RequestPanel(holder, board, on_changed=lambda: None, root=root)
+            panel = RequestPanel(holder, board, on_changed=lambda: None, root=root)
             panel._want_art = lambda _url: None  # type: ignore[method-assign]
             panel.frame.pack(fill="both", expand=True)
             root.geometry("640x480")
@@ -129,7 +131,7 @@ class RequestCardTests(unittest.TestCase):
         try:
             holder = tk.Frame(root)
             holder.pack(fill="both", expand=True)
-            panel = _RequestPanel(holder, _Board(3), on_changed=lambda: None, root=root)
+            panel = RequestPanel(holder, _Board(3), on_changed=lambda: None, root=root)
             panel.frame.pack(fill="both", expand=True)
             root.geometry("700x900")
             root.update()
@@ -151,7 +153,7 @@ class RequestCardTests(unittest.TestCase):
             holder = tk.Frame(root)
             holder.pack(fill="both", expand=True)
             board = _Board(10)
-            panel = _RequestPanel(holder, board, on_changed=lambda: None, root=root)
+            panel = RequestPanel(holder, board, on_changed=lambda: None, root=root)
             panel.frame.pack(fill="both", expand=True)
             root.geometry("700x560")
             root.update()
@@ -169,6 +171,66 @@ class RequestCardTests(unittest.TestCase):
             root.destroy()
 
 
+class RewardRowTests(unittest.TestCase):
+    def test_a_missing_reward_offers_create_and_sends_the_cost(self) -> None:
+        root = tk.Tk()
+        try:
+            saved: list[int] = []
+            panel = RequestPanel(root, _Board(0), on_changed=lambda: None, root=root, on_save_reward=saved.append)
+            panel.frame.pack(fill="both", expand=True)
+            root.geometry("700x600")
+            panel.show_reward("unknown", "", 0)
+            root.update()
+            self.assertFalse(panel._reward.winfo_ismapped())
+
+            panel.show_reward("missing", MISSING, DEFAULT_COST)
+            root.update()
+            self.assertTrue(panel._reward_form.winfo_ismapped())
+            self.assertEqual(panel._reward_button.cget("text"), "Create reward")
+            self.assertEqual(panel._cost.get(), "500")
+
+            panel._cost.delete(0, "end")
+            panel._cost.insert(0, "1,000")
+            panel._save_reward()
+            self.assertEqual(saved, [1000])
+
+            panel.show_reward("working", "Creating the reward…", 0)
+            self.assertEqual(str(panel._reward_button.cget("state")), "disabled")
+            self.assertEqual(panel._cost.get(), "1,000")
+
+            panel.show_reward("managed", MANAGED, 1000)
+            self.assertEqual(panel._reward_button.cget("text"), "Save cost")
+            self.assertEqual(str(panel._reward_button.cget("state")), "normal")
+        finally:
+            root.destroy()
+
+    def test_a_bad_cost_is_not_sent(self) -> None:
+        root = tk.Tk()
+        try:
+            saved: list[int] = []
+            panel = RequestPanel(root, _Board(0), on_changed=lambda: None, root=root, on_save_reward=saved.append)
+            panel.show_reward("missing", MISSING, DEFAULT_COST)
+            for text in ("", "0", "abc", "-5"):
+                panel._cost.delete(0, "end")
+                panel._cost.insert(0, text)
+                panel._save_reward()
+            self.assertEqual(saved, [])
+        finally:
+            root.destroy()
+
+    def test_without_a_save_callback_the_row_stays_hidden(self) -> None:
+        root = tk.Tk()
+        try:
+            panel = RequestPanel(root, _Board(0), on_changed=lambda: None, root=root)
+            panel.frame.pack(fill="both", expand=True)
+            root.geometry("700x600")
+            panel.show_reward("missing", MISSING, DEFAULT_COST)
+            root.update()
+            self.assertFalse(panel._reward.winfo_ismapped())
+        finally:
+            root.destroy()
+
+
 class CommandScrollTests(unittest.TestCase):
     def test_many_commands_keep_add_on_screen_and_scroll_only_the_rows(self) -> None:
         root = tk.Tk()
@@ -179,7 +241,7 @@ class CommandScrollTests(unittest.TestCase):
                     commands.add_text_command(f"cmd{number}", f"reply {number}")
                 holder = tk.Frame(root)
                 holder.pack(fill="both", expand=True)
-                panel = _CommandPanel(holder, commands, on_changed=lambda: None)
+                panel = CommandPanel(holder, commands, on_changed=lambda: None)
                 panel.frame.pack(fill="x")
                 root.geometry("520x640")
                 root.update()
@@ -191,6 +253,39 @@ class CommandScrollTests(unittest.TestCase):
                 region = _region_height(panel._rows.canvas)
                 self.assertAlmostEqual(region, panel._list.winfo_reqheight(), delta=4)
                 self.assertGreater(region, panel._rows.canvas.winfo_height() + 20)
+        finally:
+            root.destroy()
+
+
+class CommandOptionTests(unittest.TestCase):
+    def test_more_options_adds_a_moderator_command_with_an_alias(self) -> None:
+        root = tk.Tk()
+        try:
+            with tempfile.TemporaryDirectory() as folder:
+                commands = CommandFile(Path(folder) / "commands.json")
+                holder = tk.Frame(root)
+                holder.pack(fill="both", expand=True)
+                panel = CommandPanel(holder, commands, on_changed=lambda: None)
+                panel.frame.pack(fill="x")
+                root.geometry("520x640")
+                root.update()
+                self.assertFalse(panel._options.winfo_ismapped())
+                panel._toggle_options()
+                root.update()
+                self.assertTrue(panel._options.winfo_ismapped())
+                panel._name.insert(0, "so")
+                panel._reply.insert(0, "Follow {target}")
+                panel._permission.set("Moderators")
+                panel._cooldown.insert(0, "5")
+                panel._aliases.insert(0, "shoutout")
+                self.assertEqual(panel._add_event(None), "break")  # type: ignore[arg-type]
+                name, command = commands.text_entries()[0]
+                self.assertEqual(name, "!so")
+                self.assertEqual(command.permission, "moderator")
+                self.assertEqual(command.cooldown_seconds, 5)
+                self.assertEqual(command.aliases, ("!shoutout",))
+                self.assertEqual(panel._name.get(), "")
+                self.assertEqual(panel._permission.get(), "Everyone")
         finally:
             root.destroy()
 

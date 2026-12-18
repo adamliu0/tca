@@ -6,7 +6,7 @@ from tca.commands import CommandFile
 from tca.now_playing import WidgetSite
 from tca.spotify import SpotifyNow, SpotifyUnavailable
 from tca.status import AppStatus
-from tca.ui import _GOLDEN, StatusWindow, golden_window
+from tca.ui.window import GOLDEN, StatusWindow, golden_window
 
 
 class GoldenWindowTests(unittest.TestCase):
@@ -14,19 +14,54 @@ class GoldenWindowTests(unittest.TestCase):
         width, height = golden_window(800, 700, 1920, 1080)
         self.assertGreaterEqual(width, 800)
         self.assertGreaterEqual(height, 700)
-        self.assertAlmostEqual(width / height, _GOLDEN, delta=0.02)
+        self.assertAlmostEqual(width / height, GOLDEN, delta=0.02)
 
     def test_a_wide_window_grows_taller(self) -> None:
         width, height = golden_window(1000, 400, 1920, 1080)
         self.assertGreaterEqual(width, 1000)
         self.assertGreaterEqual(height, 400)
-        self.assertAlmostEqual(width / height, _GOLDEN, delta=0.02)
+        self.assertAlmostEqual(width / height, GOLDEN, delta=0.02)
 
     def test_the_rectangle_stays_on_screen(self) -> None:
         width, height = golden_window(900, 1100, 1280, 720)
         self.assertLessEqual(width, 1280)
         self.assertLessEqual(height, 720)
-        self.assertAlmostEqual(width / height, _GOLDEN, delta=0.03)
+        self.assertAlmostEqual(width / height, GOLDEN, delta=0.03)
+
+
+class FirstLaunchTests(unittest.TestCase):
+    def test_connections_open_when_an_account_needs_its_app(self) -> None:
+        status = AppStatus()
+        status.mark_spotify_connected()
+        window = StatusWindow(status, lambda: None, lambda: None)
+        try:
+            window._sync()
+            self.assertFalse(window._connections._open)
+            status.mark_twitch_needs_app()
+            window._sync()
+            self.assertTrue(window._connections._open)
+            window._connections.open(False)
+            window._sync()
+            self.assertFalse(window._connections._open)
+        finally:
+            window.root.destroy()
+
+    def test_the_empty_command_list_is_not_cut_off(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            commands = CommandFile(Path(folder) / "commands.json")
+            status = AppStatus()
+            status.mark_twitch_needs_app()
+            status.mark_spotify_needs_app()
+            window = StatusWindow(status, lambda: None, lambda: None, commands=commands)
+            try:
+                window._sync()
+                window._connections.open(False)
+                window.root.update()
+                panel = window._commands
+                assert panel is not None
+                self.assertGreaterEqual(panel._rows.canvas.winfo_height() + 2, panel._list.winfo_reqheight())
+            finally:
+                window.root.destroy()
 
 
 class UnlinkTests(unittest.TestCase):

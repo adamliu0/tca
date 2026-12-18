@@ -1,19 +1,20 @@
 import tkinter as tk
 import unittest
 
-from tca.ui import _CredentialForm, _EntryBar, _RoundButton, _paint_eye
+from tca.ui.connections import CredentialForm
+from tca.ui.widgets import EntryBar, RoundButton, paint_eye
 
 
-def _entry_bar(entry: tk.Entry) -> _EntryBar:
+def _entry_bar(entry: tk.Entry) -> EntryBar:
     widget: tk.Misc = entry
-    while not isinstance(widget, _EntryBar):
+    while not isinstance(widget, EntryBar):
         widget = widget.nametowidget(widget.winfo_parent())
     return widget
 
 
-def _copy_buttons(widget: tk.Misc) -> list[_RoundButton]:
-    found: list[_RoundButton] = []
-    if isinstance(widget, _RoundButton) and widget.cget("text") == "Copy":
+def _copy_buttons(widget: tk.Misc) -> list[RoundButton]:
+    found: list[RoundButton] = []
+    if isinstance(widget, RoundButton) and widget.cget("text") == "Copy":
         found.append(widget)
     for child in widget.winfo_children():
         found.extend(_copy_buttons(child))
@@ -26,12 +27,12 @@ class SecretFieldTests(unittest.TestCase):
         root.withdraw()
         try:
             canvas = tk.Canvas(root, bg="#0e0e10", width=44, height=34)
-            _paint_eye(canvas, revealed=True)
+            paint_eye(canvas, revealed=True)
             open_item = canvas.find_all()[0]
             self.assertEqual(len(canvas.find_all()), 1)
             self.assertEqual(canvas.itemcget(open_item, "fill"), "#adadb8")
             open_text = canvas.itemcget(open_item, "text")
-            _paint_eye(canvas, revealed=False)
+            paint_eye(canvas, revealed=False)
             hidden_item = canvas.find_all()[0]
             self.assertEqual(len(canvas.find_all()), 1)
             self.assertEqual(canvas.itemcget(hidden_item, "fill"), "#adadb8")
@@ -44,7 +45,7 @@ class SecretFieldTests(unittest.TestCase):
         try:
             holder = tk.Frame(root)
             holder.pack()
-            form = _CredentialForm(
+            form = CredentialForm(
                 holder,
                 root,
                 title="Twitch",
@@ -73,7 +74,7 @@ class SecretFieldTests(unittest.TestCase):
         try:
             holder = tk.Frame(root)
             holder.pack(fill="both", expand=True)
-            form = _CredentialForm(
+            form = CredentialForm(
                 holder,
                 root,
                 title="Twitch connection",
@@ -107,7 +108,7 @@ class SecretFieldTests(unittest.TestCase):
         try:
             holder = tk.Frame(root)
             holder.pack()
-            form = _CredentialForm(
+            form = CredentialForm(
                 holder,
                 root,
                 title="Twitch",
@@ -124,7 +125,7 @@ class SecretFieldTests(unittest.TestCase):
             root.update()
             self.assertEqual(form._secret.cget("show"), "*")
             owner = form._secret
-            while not any(isinstance(child, _RoundButton) for child in owner.winfo_children()):
+            while not any(isinstance(child, RoundButton) for child in owner.winfo_children()):
                 owner = owner.master
             form._copy_text(form._secret.get(), owner)
             self.assertEqual(root.clipboard_get(), "client-secret")
@@ -138,7 +139,7 @@ class SecretFieldTests(unittest.TestCase):
             holder = tk.Frame(root, width=320, height=560)
             holder.pack_propagate(False)
             holder.pack()
-            form = _CredentialForm(
+            form = CredentialForm(
                 holder,
                 root,
                 title="Twitch",
@@ -165,8 +166,8 @@ class SecretFieldTests(unittest.TestCase):
         root = tk.Tk()
         root.withdraw()
         try:
-            copy = _RoundButton(root, text="Copy", command=None)
-            save = _RoundButton(root, text="Save Twitch app", command=None, size="regular")
+            copy = RoundButton(root, text="Copy", command=None)
+            save = RoundButton(root, text="Save Twitch app", command=None, size="regular")
             self.assertEqual(copy._colors()[0], "#9146ff")
             self.assertEqual(save._colors()[0], "#9146ff")
             kinds = {copy.type(item) for item in copy.find_all()}

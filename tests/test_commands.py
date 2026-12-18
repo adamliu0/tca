@@ -8,9 +8,13 @@ from tca.commands import (
     CommandFileError,
     HandlerCommand,
     TextCommand,
+    chatter_rank,
     command_name,
     on_cooldown,
+    parse_aliases,
     parse_commands,
+    permits,
+    render_reply,
 )
 
 
@@ -104,6 +108,79 @@ class CommandTests(unittest.TestCase):
             self.assertEqual(commands.text_commands(), [])
             self.assertIn("!song", commands.book.commands)
             self.assertNotIn("!discord", json.loads(path.read_text(encoding="utf-8")))
+
+    def test_settings_objects_add_permission_cooldown_and_aliases(self) -> None:
+        book = parse_commands(
+            {
+                "cooldown_seconds": 10,
+                "!so": {"reply": "Go follow {target}!", "permission": "mods", "cooldown_seconds": 3, "aliases": ["shoutout"]},
+                "!song": {"handler": "spotify_song", "aliases": ["!music"]},
+                "!discord": "https://discord.gg/example",
+            }
+        )
+        matched = book.match("!SHOUTOUT @friend")
+        assert matched is not None
+        name, command = matched
+        self.assertEqual(name, "!so")
+        self.assertIsInstance(command, TextCommand)
+        self.assertEqual(command.permission, "moderator")
+        self.assertEqual(book.cooldown_for(command), 3)
+        self.assertEqual(book.match("!music")[0], "!song")  # type: ignore[index]
+        self.assertEqual(book.cooldown_for(book.commands["!discord"]), 10)
+
+    def test_bad_settings_are_rejected(self) -> None:
+        for bad in (
+            {"!a": {"reply": "x", "permission": "admins"}},
+            {"!a": {"reply": "x", "cooldown_seconds": -1}},
+            {"!a": {"reply": "x", "handler": "spotify_song"}},
+            {"!a": {"permision": "mods", "reply": "x"}},
+            {"!a": {"reply": "x", "aliases": "!b"}},
+            {"!a": {"reply": "x", "aliases": ["!b"]}, "!b": "y"},
+            {"!a": {"reply": "x", "aliases": ["!c"]}, "!b": {"reply": "y", "aliases": ["!c"]}},
+        ):
+            with self.subTest(bad=bad), self.assertRaises(CommandFileError):
+                parse_commands(bad)
+
+    def test_permission_ranks(self) -> None:
+        viewer = chatter_rank(broadcaster=False, moderator=False, vip=False, subscriber=False)
+        mod = chatter_rank(broadcaster=False, moderator=True, vip=False, subscriber=True)
+        me = chatter_rank(broadcaster=True, moderator=False, vip=False, subscriber=False)
+        self.assertTrue(permits("everyone", viewer))
+        self.assertFalse(permits("subscriber", viewer))
+        self.assertTrue(permits("vip", mod))
+        self.assertFalse(permits("broadcaster", mod))
+        self.assertTrue(permits("broadcaster", me))
+
+    def test_placeholders_fill_names_but_never_copy_viewer_text(self) -> None:
+        text = "Hi {user}, check out {target} on {channel}'s stream"
+        self.assertEqual(
+            render_reply(text, user="Ada", channel="Streamer", message="!so @Friend_1 extra words"),
+            "Hi Ada, check out Friend_1 on Streamer's stream",
+        )
+        self.assertEqual(
+            render_reply("{target}", user="Ada", channel="me", message="!so /ban someone"),
+            "Ada",
+        )
+        self.assertEqual(render_reply("{TARGET} {unknown}", user="Ada", channel="me", message="!so"), "Ada {unknown}")
+
+    def test_added_settings_are_saved_and_removable(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "commands.json"
+            commands = CommandFile(path)
+            commands.add_text_command("lurk", "{user} is lurking", permission="subscriber", cooldown_seconds=30, aliases=["!l"])
+            saved = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(
+                saved["!lurk"],
+                {"reply": "{user} is lurking", "permission": "subscriber", "cooldown_seconds": 30, "aliases": ["!l"]},
+            )
+            name, command = commands.text_entries()[0]
+            self.assertEqual((name, command.aliases), ("!lurk", ("!l",)))
+            self.assertEqual(commands.book.match("!l")[0], "!lurk")  # type: ignore[index]
+            with self.assertRaises(CommandFileError):
+                commands.add_text_command("!other", "x", aliases=["!song"])
+            commands.remove_text_command("!lurk")
+            self.assertNotIn("!lurk", json.loads(path.read_text(encoding="utf-8")))
+            self.assertEqual(parse_aliases("dc, !Discord2  x"), ("!dc", "!discord2", "!x"))
 
     def test_missing_file_is_created(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
